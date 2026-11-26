@@ -92,7 +92,9 @@ def add_pack(db: Session, data) -> Operation:
         actual_paths=[],
         on_hold=False,
     )
-    op.refs = [PackRef(kind=r.kind, ref_no=r.ref_no) for r in data.refs]
+    op.refs = [
+        PackRef(kind=r.kind, ref_no=r.ref_no, grams=r.grams) for r in data.refs
+    ]
     db.add(op)
     return op
 
@@ -120,5 +122,6 @@ def serialize_operation(op: Operation) -> dict:
         "actual_paths": op.actual_paths,
         "on_hold": op.on_hold,
         "passed": op.passed,
-        "refs": [{"kind": r.kind, "ref_no": r.ref_no} for r in op.refs],
+        "refs": [{"kind": r.kind, "ref_no": r.ref_no, "grams": r.grams}
+                 for r in op.refs],
     }

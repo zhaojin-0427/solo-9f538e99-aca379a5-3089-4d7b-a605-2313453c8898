@@ -1,10 +1,24 @@
-"""ORM models: ingredient batches, operations (packing/cleaning) and their links."""
+"""ORM models: ingredient batches, operations, packing refs and rework weights."""
 from __future__ import annotations
 
-from sqlalchemy import JSON, Boolean, ForeignKey, Integer, String, UniqueConstraint
+from datetime import datetime, timezone
+
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Integer,
+    String,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .database import Base
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 class IngredientBatch(Base):
@@ -49,6 +63,10 @@ class PackRef(Base):
 
     kind = "ingredient" -> ref_no points at IngredientBatch.batch_no
     kind = "rework"      -> ref_no points at an earlier Operation.product_batch_no
+
+    ``grams`` is the positive integer weight directly requisitioned from an
+    earlier finished batch. It is required once that consumed batch has
+    write-off enabled, and stays NULL for ordinary (not yet enabled) rework.
     """
 
     __tablename__ = "pack_refs"
@@ -58,5 +76,50 @@ class PackRef(Base):
     operation_id: Mapped[int] = mapped_column(ForeignKey("operations.id"), index=True)
     kind: Mapped[str] = mapped_column(String(16))
     ref_no: Mapped[str] = mapped_column(String(64), index=True)
+    grams: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     operation: Mapped[Operation] = relationship(back_populates="refs")
+
+
+class RequisitionWeight(Base):
+    """Weight ledger of direct requisitions of one finished batch.
+
+    One row per (consumed batch, consumer batch) pair. During stocktaking rows
+    are backfilled (and may be re-filled) by the requisitioner; after the
+    consumed batch is write-off enabled, rows are written automatically by
+    packing and are no longer editable.
+    """
+
+    __tablename__ = "requisition_weights"
+    __table_args__ = (
+        UniqueConstraint("consumed_batch_no", "consumer_batch_no",
+                         name="uq_requisition_weight_pair"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    consumed_batch_no: Mapped[str] = mapped_column(String(64), index=True)
+    consumer_batch_no: Mapped[str] = mapped_column(String(64), index=True)
+    grams: Mapped[int] = mapped_column(Integer)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+
+class BatchReconcile(Base):
+    """Write-off enablement for one consumed finished batch (at most once)."""
+
+    __tablename__ = "batch_reconciles"
+    __table_args__ = (UniqueConstraint("batch_no", name="uq_batch_reconcile"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    batch_no: Mapped[str] = mapped_column(String(64), index=True)
+    total_grams: Mapped[int] = mapped_column(Integer)
+    remaining_grams: Mapped[int] = mapped_column(Integer)
+    enabled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+
+class LedgerLock(Base):
+    """Single row used to take SQLite's write lock before ledger reads."""
+
+    __tablename__ = "ledger_lock"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    touch_count: Mapped[int] = mapped_column(Integer, default=0)

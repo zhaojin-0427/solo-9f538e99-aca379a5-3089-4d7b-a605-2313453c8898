@@ -3,10 +3,10 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import func, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
-from . import crud
+from . import crud, ledger
 from .database import get_db
 from .engine import affected_closure
 from .models import IngredientBatch, Operation
@@ -19,10 +19,24 @@ from .schemas import (
     OperationOut,
     PackIn,
     CleanIn,
+    ReconcileEnableIn,
+    ReconcileEnableOut,
+    ReconcileRemainderOut,
+    RequisitionLedgerOut,
     StatusOut,
+    WeighIn,
+    WeighOut,
 )
 
 router = APIRouter()
+
+
+def _raise_ledger(exc: ledger.LedgerError) -> None:
+    raise HTTPException(exc.status_code, detail=exc.detail)
+
+
+def _busy() -> HTTPException:
+    return HTTPException(503, "database busy; please retry")
 
 
 # ---------------- ingredients ----------------
@@ -49,18 +63,44 @@ def _check_seq_free(db: Session, seq: int) -> None:
         raise HTTPException(409, f"seq {seq} already used; operations must stay shift-ordered")
 
 
+def _require_product(db: Session, batch_no: str) -> None:
+    if db.scalar(select(Operation.id).where(
+            Operation.op_type == "pack",
+            Operation.product_batch_no == batch_no)) is None:
+        raise HTTPException(404, f"finished product batch {batch_no} not found")
+
+
 @router.post("/operations/pack", response_model=OperationOut, status_code=201,
              tags=["operations"])
 def create_pack(data: PackIn, db: Session = Depends(get_db)):
-    _check_seq_free(db, data.seq)
-    if db.scalar(select(Operation.id).where(
-            Operation.product_batch_no == data.product_batch_no)):
-        raise HTTPException(409, f"product batch {data.product_batch_no} already exists")
-    op = crud.add_pack(db, data)
+    """Pack one finished batch (装盒).
+
+    A ``rework`` ref that takes from a write-off enabled batch must carry a
+    positive integer ``grams``; the deduction and the packing commit together,
+    so a shortage on any batch rejects the whole packing. Refs from batches
+    without write-off keep working without ``grams``.
+    """
     try:
+        # Take the write lock first (before any read) so remaining-grams reads
+        # see the latest committed state and concurrent packings serialize.
+        ledger.lock(db)
+        _check_seq_free(db, data.seq)
+        if db.scalar(select(Operation.id).where(
+                Operation.product_batch_no == data.product_batch_no)):
+            raise HTTPException(
+                409, f"product batch {data.product_batch_no} already exists")
+        op = crud.add_pack(db, data)
         db.flush()
+        ledger.check_and_consume(
+            db, data.product_batch_no, [r for r in data.refs if r.kind == "rework"])
         crud.recompute_and_persist(db)
         db.commit()
+    except ledger.LedgerError as exc:
+        db.rollback()  # no operation and no deduction take effect
+        _raise_ledger(exc)
+    except OperationalError:
+        db.rollback()
+        raise _busy()
     except IntegrityError:
         db.rollback()
         raise HTTPException(409, "conflicting operation")
@@ -139,6 +179,64 @@ def correct_cleaning(seq: int, data: CorrectCleanIn, db: Session = Depends(get_d
         message=("conclusion unchanged" if not changed
                  else f"cleaning corrected; {len(examined)} batches re-examined, hold list regenerated"),
     )
+
+
+# ---------------- requisition weight ledger ----------------
+@router.post("/reconcile/{batch_no}/requisitions", response_model=WeighOut,
+             status_code=201, tags=["reconcile"])
+def weigh_requisition(batch_no: str, data: WeighIn, db: Session = Depends(get_db)):
+    """Stocktake: add or re-fill one direct requisition weight of ``batch_no``.
+
+    ``consumer_batch_no`` is the requisitioning product batch. The same pair
+    may be filled again while stocktaking, which overwrites the previous number.
+    """
+    _require_product(db, batch_no)
+    try:
+        return ledger.weigh(db, batch_no, data.consumer_batch_no, data.grams)
+    except ledger.LedgerError as exc:
+        db.rollback()
+        _raise_ledger(exc)
+    except OperationalError:
+        db.rollback()
+        raise _busy()
+
+
+@router.get("/reconcile/{batch_no}/requisitions", response_model=RequisitionLedgerOut,
+            tags=["reconcile"])
+def requisition_ledger(batch_no: str, db: Session = Depends(get_db)):
+    """Direct requisitions of ``batch_no`` and their registered weights."""
+    _require_product(db, batch_no)
+    try:
+        return ledger.ledger_view(db, batch_no)
+    except ledger.LedgerError as exc:
+        _raise_ledger(exc)
+
+
+@router.post("/reconcile/{batch_no}/enable", response_model=ReconcileEnableOut,
+             status_code=201, tags=["reconcile"])
+def enable_reconcile(batch_no: str, data: ReconcileEnableIn,
+                     db: Session = Depends(get_db)):
+    """Enable write-off once for a batch with its original reworkable total."""
+    _require_product(db, batch_no)
+    try:
+        return ledger.enable(db, batch_no, data.total_grams)
+    except ledger.LedgerError as exc:
+        db.rollback()
+        _raise_ledger(exc)
+    except OperationalError:
+        db.rollback()
+        raise _busy()
+
+
+@router.get("/reconcile/{batch_no}", response_model=ReconcileRemainderOut,
+            tags=["reconcile"])
+def reconcile_remainder(batch_no: str, db: Session = Depends(get_db)):
+    """Remaining grams of an enabled batch (or ``enabled=false``)."""
+    _require_product(db, batch_no)
+    try:
+        return ledger.remainder(db, batch_no)
+    except ledger.LedgerError as exc:
+        _raise_ledger(exc)
 
 
 # ---------------- status ----------------

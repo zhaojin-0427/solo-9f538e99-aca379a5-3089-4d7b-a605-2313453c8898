@@ -1,13 +1,26 @@
 """Pydantic request / response schemas."""
 from __future__ import annotations
 
-from typing import Literal
+from datetime import datetime, timezone
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
+
+
+def _aware_utc(v: datetime | None) -> datetime | None:
+    """SQLite drops tzinfo on round-trip; treat stored timestamps as UTC."""
+    if isinstance(v, datetime) and v.tzinfo is None:
+        return v.replace(tzinfo=timezone.utc)
+    return v
 
 LINE_A = "A"
 LINE_B = "B"
 LINES = (LINE_A, LINE_B)
+
+
+def _positive_grams(**kwargs) -> Any:
+    """A requisition weight is always a positive whole number of grams."""
+    return Field(strict=True, gt=0, examples=[30], **kwargs)
 
 
 # ---------- ingredient ----------
@@ -30,6 +43,12 @@ class IngredientOut(IngredientIn):
 class PackRefIn(BaseModel):
     kind: Literal["ingredient", "rework"]
     ref_no: str = Field(min_length=1, max_length=64)
+    #: 直接领用正整数克数；仅当所领用成品批已启用核销时必填（装盒）
+    grams: int | None = _positive_grams(default=None)
+
+
+class PackRefOut(PackRefIn):
+    pass
 
 
 # ---------- operations ----------
@@ -39,6 +58,16 @@ class PackIn(BaseModel):
     product_batch_no: str = Field(min_length=1, max_length=64)
     refs: list[PackRefIn] = Field(default_factory=list)
     label_allergens: list[str] = Field(default_factory=list)
+
+    @field_validator("refs")
+    @classmethod
+    def _grams_only_for_rework(cls, v: list[PackRefIn]) -> list[PackRefIn]:
+        for ref in v:
+            if ref.kind == "ingredient" and ref.grams is not None:
+                raise ValueError(
+                    "grams applies only to rework refs (a direct requisition of "
+                    "a finished product batch)")
+        return v
 
     @field_validator("label_allergens")
     @classmethod
@@ -63,7 +92,7 @@ class OperationOut(BaseModel):
     actual_paths: list[list[str]] | None
     on_hold: bool | None
     passed: bool | None
-    refs: list[PackRefIn]
+    refs: list[PackRefOut]
 
 
 # ---------- hold list ----------
@@ -98,6 +127,86 @@ class CorrectCleanOut(BaseModel):
     examined_count: int
     hold_list: HoldListOut
     message: str
+
+
+# ---------- requisition weight ledger (盘点补记 + 启用核销) ----------
+class WeighIn(BaseModel):
+    """盘点时给已有成品批补记/改填一笔直接领用。
+
+    The batch whose ledger is filled in is the URL path ``batch_no``;
+    ``consumer_batch_no`` is the 领用方 product batch that directly took it.
+    """
+
+    consumer_batch_no: str = Field(min_length=1, max_length=64)
+    grams: int = _positive_grams()
+
+
+class WeighOut(BaseModel):
+    product_batch_no: str
+    consumer_batch_no: str
+    grams: int
+    updated_at: datetime
+    enabled: bool
+
+    @field_validator("updated_at")
+    @classmethod
+    def _tz_updated_at(cls, v: datetime) -> datetime:
+        return _aware_utc(v)
+
+
+class ReconcileEnableIn(BaseModel):
+    """启用核销：填该批最初可供回配的总克数。"""
+
+    total_grams: int = _positive_grams()
+
+
+class MissingRequisitionItem(BaseModel):
+    consumer_batch_no: str
+    registered_grams: int
+
+
+class ReconcileEnableOut(BaseModel):
+    batch_no: str
+    total_grams: int
+    registered_grams: int
+    remaining_grams: int
+    requisition_count: int
+    missing_requisitions: list[MissingRequisitionItem]
+    enabled_at: datetime
+
+    @field_validator("enabled_at")
+    @classmethod
+    def _tz_enabled_at(cls, v: datetime | None) -> datetime | None:
+        return _aware_utc(v)
+
+
+class ReconcileRemainderOut(BaseModel):
+    batch_no: str
+    enabled: bool
+    total_grams: int | None = None
+    used_grams: int | None = None
+    remaining_grams: int | None = None
+    enabled_at: datetime | None = None
+
+    @field_validator("enabled_at")
+    @classmethod
+    def _tz_enabled_at(cls, v: datetime | None) -> datetime | None:
+        return _aware_utc(v)
+
+
+class RequisitionEntry(BaseModel):
+    consumer_batch_no: str
+    grams: int | None
+    recorded: bool
+
+
+class RequisitionLedgerOut(BaseModel):
+    batch_no: str
+    enabled: bool
+    total_grams: int | None = None
+    registered_grams: int
+    remaining_grams: int | None = None
+    entries: list[RequisitionEntry]
 
 
 class StatusOut(BaseModel):
